@@ -1,0 +1,42 @@
+const { chromium } = require('playwright'); const fs = require('fs'), http = require('http'); const OUT = process.argv[2], D = require('path').join(__dirname, '..');
+const T = { html: 'text/html', js: 'text/javascript', png: 'image/png', webp: 'image/webp', webmanifest: 'application/manifest+json' };
+const srv = http.createServer((q, r) => { const f = q.url.split('?')[0].replace(/^\/$/, '/index.html'); try { const d = fs.readFileSync(D + f); r.setHeader('content-type', T[f.split('.').pop()]); r.end(d) } catch { r.statusCode = 404; r.end() } }).listen(8124);
+const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.exitCode = 1 };
+(async () => {
+  const b = await chromium.launch(), ctx = await b.newContext({ viewport: { width: 400, height: 860 }, deviceScaleFactor: 2, hasTouch: true }), p = await ctx.newPage(), errs = [];
+  p.on('pageerror', e => errs.push(e.message)); p.on('console', m => m.type() === 'error' && errs.push(m.text()));
+  await p.addInitScript(() => Object.defineProperty(navigator, 'geolocation', { value: { watchPosition: (s, f) => { window.__s = s; window.__f = f; return 1 }, clearWatch: () => { window.__s = null } } }));
+  await p.goto('http://localhost:8124/'); await p.click('#tab-spot'); await p.waitForFunction(() => document.getElementById('img').naturalWidth > 0);
+  const u = await p.evaluate(() => [[44.695186, -63.705019], [44.63, -63.79], [44.71, -63.65]].map(a => __utm(...a)));
+  const want = [[444139.71, 4949331.03], [437336.3, 4942151.91], [448512.12, 4950940.34]];
+  ok(u.every((q, i) => Math.hypot(q[0] - want[i][0], q[1] - want[i][1]) < .05), 'grid conversion matches pyproj');
+  // put points at known grid positions by clicking where they sit on screen
+  const put = async (e, n) => { const c = await p.evaluate(([e, n]) => { const s = document.getElementById('sheet'), b = document.getElementById('mapbox'); b.scrollLeft = (e - 442733) / 2634 * s.clientWidth - 200; b.scrollTop = (4949500 - n) / 1700 * s.clientHeight - 200; const r = s.getBoundingClientRect(); return [r.left + (e - 442733) / 2634 * r.width, r.top + (4949500 - n) / 1700 * r.height] }, [e, n]); await p.mouse.click(...c) };
+  await put(444140, 4949300); await put(443580, 4949260); await put(443730, 4948560);
+  let s = await p.evaluate(() => JSON.parse(localStorage['course-v1']).pts);
+  ok(s.length === 3 && Math.hypot(s[1].e - 443580, s[1].n - 4949260) < 5, 'taps land on the right grid position');
+  await p.screenshot({ path: OUT + '/spot_plan.png' });
+  await p.click('#ans'); console.log('legs:', (await p.innerText('#legs')).replace(/\n+/g, ' | '));
+  const be = (Math.atan2(443580 - 444140, 4949260 - 4949300) * 180 / Math.PI + 360) % 360; ok(Math.abs(parseInt((await p.innerText('.leg strong'))) - be) <= 1.5, 'bearing start to 1 is ' + be.toFixed(0));
+  await p.click('#leave'); ok(!(await p.innerText('#legs')).includes('°'), 'answers hide when you set off');
+  // inverse by search, to feed GPS at grid positions
+  await p.evaluate(() => window.__at = (e, n, ac, k = 5) => { let la = 44.69, lo = -63.71; for (let i = 0; i < 8; i++) { const [x, y] = __utm(la, lo); la += (n - y) / 111130; lo += (e - x) / 79200 } for (let i = 0; i < k && window.__s; i++) __s({ coords: { latitude: la, longitude: lo, accuracy: ac } }) });
+  const P = s, mid = (a, b, t, off) => { const dx = b.e - a.e, dy = b.n - a.n, L = Math.hypot(dx, dy); return [a.e + dx * t + dy / L * off, a.n + dy * t - dx / L * off] };
+  const q = async (btn, pos, ac = 6) => { await p.click(btn); await p.evaluate(([e, n, a]) => __at(e, n, a), [...pos, ac]); return p.innerText('#tell') };
+  let t = await q('#track-me', mid(P[0], P[1], .5, 40)); console.log(' ', t); ok(/40 m right/.test(t) && /280 m to go/.test(t), 'on track: 40 m right, halfway');
+  t = await q('#track-me', mid(P[0], P[1], .5, -5)); console.log(' ', t); ok(/on your line/.test(t), 'on track: on the line');
+  t = await q('#track-me', mid(P[0], P[1], 1.1, 0)); console.log(' ', t); ok(/too far/.test(t), 'on track: overshot');
+  t = await q('#here', [P[1].e + 50, P[1].n]); console.log(' ', t); ok(/50 m off/.test(t) && /west/.test(t), 'missed by 50 m, spot is west');
+  t = await q('#here', [P[1].e + 8, P[1].n + 8]); console.log(' ', t); ok(/Found it/.test(t) && /11 m/.test(t), 'found within 11 m');
+  await p.screenshot({ path: OUT + '/spot_found.png' });
+  await p.click('#next'); t = await q('#lost', mid(P[1], P[2], .4, 90)); console.log(' ', t); ok(/blue dot/.test(t), 'lost shows position');
+  await p.waitForTimeout(300); await p.screenshot({ path: OUT + '/spot_lost.png' });
+  await q('#here', [P[2].e - 15, P[2].n]); await p.click('#next'); ok(await p.isVisible('#again'), 'course finishes'); console.log('end:', (await p.innerText('#legs')).replace(/\n+/g, ' | '));
+  await p.click('#again'); await p.click('#wipe'); await p.click('#unwipe'); ok((await p.evaluate(() => JSON.parse(localStorage['course-v1']).pts.length)) === 3, 'clear can be undone');
+  await p.click('#leave'); await p.click('#here'); await p.evaluate(() => __f({ code: 1 })); ok(/blocked/.test(await p.innerText('#tell')) && await p.isEnabled('#here'), 'blocked location explained'); await p.click('#edit');
+  await p.selectOption('#which', 'b2'); await p.waitForFunction(() => document.getElementById('img').src.includes('b2') && document.getElementById('img').naturalWidth > 0);
+  ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no sideways page scroll');
+  await p.evaluate(() => navigator.serviceWorker.ready); await p.waitForTimeout(800); srv.closeAllConnections(); srv.close(); await ctx.setOffline(true);
+  await p.reload(); await p.selectOption('#which', 'c3'); await p.waitForFunction(() => document.getElementById('img').src.includes('c3') && document.getElementById('img').naturalWidth > 0, null, { timeout: 5000 }); ok(true, 'an unopened map sheet loads with no signal');
+  ok(!errs.length, 'no page errors ' + errs.join(' | ')); await b.close();
+})().catch(e => { console.error(String(e).slice(0, 600)); process.exit(1) });
